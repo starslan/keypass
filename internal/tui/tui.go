@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 
+	"keypass/internal/clipboard"
 	vaultcrypto "keypass/internal/crypto"
 	"keypass/internal/storage"
 	"keypass/internal/vault"
@@ -45,15 +46,15 @@ func Run(ctx context.Context, config Config) error {
 			return nil
 		}
 
-		openedVault, err := ui.unlockVault(vaultPath)
+		session, err := ui.unlockVault(vaultPath)
 		if err != nil {
 			return err
 		}
-		if openedVault == nil {
+		if session == nil {
 			continue
 		}
 
-		switchVault, err := ui.browseEntries(openedVault, vaultPath)
+		switchVault, err := ui.browseEntries(ctx, session.openedVault, vaultPath, session.masterPassword)
 		if err != nil {
 			return err
 		}
@@ -68,6 +69,11 @@ type ui struct {
 	out        io.Writer
 	reader     *bufio.Reader
 	workingDir string
+}
+
+type unlockedVault struct {
+	openedVault    *vault.Vault
+	masterPassword string
 }
 
 func newUI(config Config) (*ui, error) {
@@ -157,7 +163,7 @@ func (u *ui) selectVault() (string, error) {
 	}
 }
 
-func (u *ui) unlockVault(path string) (*vault.Vault, error) {
+func (u *ui) unlockVault(path string) (*unlockedVault, error) {
 	for {
 		clearScreen(u.out)
 		fmt.Fprintln(u.out, "Unlock vault")
@@ -175,7 +181,10 @@ func (u *ui) unlockVault(path string) (*vault.Vault, error) {
 
 		openedVault, err := storage.Load(path, password)
 		if err == nil {
-			return openedVault, nil
+			return &unlockedVault{
+				openedVault:    openedVault,
+				masterPassword: password,
+			}, nil
 		}
 		if errors.Is(err, vaultcrypto.ErrDecrypt) {
 			fmt.Fprintln(u.out, "Unable to unlock vault: wrong master password or corrupted vault.")
@@ -188,7 +197,7 @@ func (u *ui) unlockVault(path string) (*vault.Vault, error) {
 	}
 }
 
-func (u *ui) browseEntries(openedVault *vault.Vault, path string) (bool, error) {
+func (u *ui) browseEntries(ctx context.Context, openedVault *vault.Vault, path string, masterPassword string) (bool, error) {
 	query := ""
 	for {
 		clearScreen(u.out)
@@ -201,7 +210,8 @@ func (u *ui) browseEntries(openedVault *vault.Vault, path string) (bool, error) 
 		entries := openedVault.Search(query)
 		renderEntries(u.out, entries)
 		fmt.Fprintln(u.out)
-		fmt.Fprintln(u.out, "Commands: / search, Enter clear search, s switch vault, q quit")
+		fmt.Fprintln(u.out, "Commands: number view, n new, e N edit, d N delete, c N copy password")
+		fmt.Fprintln(u.out, "          /query search, Enter clear search, s switch vault, q quit")
 
 		answer, err := u.prompt("> ")
 		if err != nil {
@@ -215,12 +225,234 @@ func (u *ui) browseEntries(openedVault *vault.Vault, path string) (bool, error) 
 			return false, nil
 		case strings.EqualFold(answer, "s"):
 			return true, nil
+		case strings.EqualFold(answer, "n") || strings.EqualFold(answer, "new"):
+			if err := u.createEntry(openedVault, path, masterPassword); err != nil {
+				return false, err
+			}
 		case strings.HasPrefix(answer, "/"):
 			query = strings.TrimSpace(strings.TrimPrefix(answer, "/"))
 		default:
-			query = answer
+			command, argument := splitCommand(answer)
+			switch {
+			case command == "":
+				query = answer
+			case command == "e" || command == "edit":
+				entry, ok := entryByNumber(entries, argument)
+				if !ok {
+					if err := u.showInvalidEntryNumber(); err != nil {
+						return false, err
+					}
+					continue
+				}
+				if err := u.editEntry(openedVault, path, masterPassword, entry); err != nil {
+					return false, err
+				}
+			case command == "d" || command == "delete" || command == "rm":
+				entry, ok := entryByNumber(entries, argument)
+				if !ok {
+					if err := u.showInvalidEntryNumber(); err != nil {
+						return false, err
+					}
+					continue
+				}
+				if err := u.deleteEntry(openedVault, path, masterPassword, entry); err != nil {
+					return false, err
+				}
+			case command == "c" || command == "copy":
+				entry, ok := entryByNumber(entries, argument)
+				if !ok {
+					if err := u.showInvalidEntryNumber(); err != nil {
+						return false, err
+					}
+					continue
+				}
+				if err := u.copyPassword(ctx, entry); err != nil {
+					return false, err
+				}
+			default:
+				entry, ok := entryByNumber(entries, answer)
+				if !ok {
+					query = answer
+					continue
+				}
+				if err := u.viewEntry(ctx, entry); err != nil {
+					return false, err
+				}
+			}
 		}
 	}
+}
+
+func (u *ui) createEntry(openedVault *vault.Vault, path string, masterPassword string) error {
+	clearScreen(u.out)
+	fmt.Fprintln(u.out, "New entry")
+	fmt.Fprintln(u.out, "Leave title empty to cancel.")
+	fmt.Fprintln(u.out)
+
+	input, ok, err := u.promptEntryInput(vault.Entry{})
+	if err != nil || !ok {
+		return err
+	}
+	if _, err := openedVault.CreateEntry(input); err != nil {
+		fmt.Fprintf(u.out, "Unable to create entry: %v\n", err)
+		return u.wait()
+	}
+	if err := storage.Save(path, openedVault, masterPassword); err != nil {
+		return err
+	}
+	fmt.Fprintln(u.out, "Entry saved.")
+	return u.wait()
+}
+
+func (u *ui) editEntry(openedVault *vault.Vault, path string, masterPassword string, entry vault.Entry) error {
+	clearScreen(u.out)
+	fmt.Fprintf(u.out, "Edit entry: %s\n", entry.Title)
+	fmt.Fprintln(u.out, "Leave fields empty to keep current values. Leave title empty when prompted with no current title to cancel.")
+	fmt.Fprintln(u.out)
+
+	input, ok, err := u.promptEntryInput(entry)
+	if err != nil || !ok {
+		return err
+	}
+	if _, err := openedVault.UpdateEntry(entry.ID, input); err != nil {
+		fmt.Fprintf(u.out, "Unable to update entry: %v\n", err)
+		return u.wait()
+	}
+	if err := storage.Save(path, openedVault, masterPassword); err != nil {
+		return err
+	}
+	fmt.Fprintln(u.out, "Entry updated.")
+	return u.wait()
+}
+
+func (u *ui) deleteEntry(openedVault *vault.Vault, path string, masterPassword string, entry vault.Entry) error {
+	clearScreen(u.out)
+	fmt.Fprintf(u.out, "Delete entry: %s\n", entry.Title)
+	answer, err := u.prompt("Type y to delete: ")
+	if err != nil {
+		return err
+	}
+	if !strings.EqualFold(strings.TrimSpace(answer), "y") {
+		return nil
+	}
+	if err := openedVault.DeleteEntry(entry.ID); err != nil {
+		fmt.Fprintf(u.out, "Unable to delete entry: %v\n", err)
+		return u.wait()
+	}
+	if err := storage.Save(path, openedVault, masterPassword); err != nil {
+		return err
+	}
+	fmt.Fprintln(u.out, "Entry deleted.")
+	return u.wait()
+}
+
+func (u *ui) viewEntry(ctx context.Context, entry vault.Entry) error {
+	clearScreen(u.out)
+	fmt.Fprintf(u.out, "Entry: %s\n", entry.Title)
+	fmt.Fprintln(u.out)
+	renderEntryDetails(u.out, entry)
+	fmt.Fprintln(u.out)
+	fmt.Fprintln(u.out, "Commands: c copy password, Enter back")
+
+	answer, err := u.prompt("> ")
+	if err != nil {
+		return err
+	}
+	if strings.EqualFold(strings.TrimSpace(answer), "c") || strings.EqualFold(strings.TrimSpace(answer), "copy") {
+		return u.copyPassword(ctx, entry)
+	}
+	return nil
+}
+
+func (u *ui) copyPassword(ctx context.Context, entry vault.Entry) error {
+	if entry.Password == "" {
+		fmt.Fprintln(u.out, "Entry has no password to copy.")
+		return u.wait()
+	}
+	if err := clipboard.Write(ctx, entry.Password); err != nil {
+		fmt.Fprintf(u.out, "Unable to copy password: %v\n", err)
+		return u.wait()
+	}
+	fmt.Fprintln(u.out, "Password copied to clipboard.")
+	return u.wait()
+}
+
+func (u *ui) promptEntryInput(current vault.Entry) (vault.EntryInput, bool, error) {
+	title, err := u.promptDefault("Title", current.Title)
+	if err != nil {
+		return vault.EntryInput{}, false, err
+	}
+	if strings.TrimSpace(title) == "" {
+		return vault.EntryInput{}, false, nil
+	}
+
+	username, err := u.promptDefault("Username", current.Username)
+	if err != nil {
+		return vault.EntryInput{}, false, err
+	}
+	password, err := u.promptPasswordDefault(current.Password)
+	if err != nil {
+		return vault.EntryInput{}, false, err
+	}
+	url, err := u.promptDefault("URL", current.URL)
+	if err != nil {
+		return vault.EntryInput{}, false, err
+	}
+	group, err := u.promptDefault("Group", current.Group)
+	if err != nil {
+		return vault.EntryInput{}, false, err
+	}
+	tags, err := u.promptDefault("Tags comma-separated", strings.Join(current.Tags, ", "))
+	if err != nil {
+		return vault.EntryInput{}, false, err
+	}
+	notes, err := u.promptDefault("Notes", current.Notes)
+	if err != nil {
+		return vault.EntryInput{}, false, err
+	}
+
+	return vault.EntryInput{
+		Title:    title,
+		Username: username,
+		Password: password,
+		URL:      url,
+		Notes:    notes,
+		Group:    group,
+		Tags:     parseTags(tags),
+	}, true, nil
+}
+
+func (u *ui) promptDefault(label string, current string) (string, error) {
+	if current == "" {
+		return u.prompt(label + ": ")
+	}
+	answer, err := u.prompt(fmt.Sprintf("%s [%s]: ", label, current))
+	if err != nil {
+		return "", err
+	}
+	if answer == "" {
+		return current, nil
+	}
+	return answer, nil
+}
+
+func (u *ui) promptPasswordDefault(current string) (string, error) {
+	if current == "" {
+		return u.promptPassword("Password: ")
+	}
+	answer, err := u.promptPassword("Password [********]: ")
+	if err != nil {
+		return "", err
+	}
+	if answer == "" {
+		return current, nil
+	}
+	return answer, nil
+}
+
+func (u *ui) showInvalidEntryNumber() error {
+	fmt.Fprintln(u.out, "Invalid entry number.")
+	return u.wait()
 }
 
 func renderEntries(out io.Writer, entries []vault.Entry) {
@@ -244,6 +476,27 @@ func renderEntries(out io.Writer, entries []vault.Entry) {
 			fmt.Fprintf(out, "  tags: %s", strings.Join(entry.Tags, ", "))
 		}
 		fmt.Fprintln(out)
+	}
+}
+
+func renderEntryDetails(out io.Writer, entry vault.Entry) {
+	if entry.Username != "" {
+		fmt.Fprintf(out, "Username: %s\n", entry.Username)
+	}
+	if entry.URL != "" {
+		fmt.Fprintf(out, "URL: %s\n", entry.URL)
+	}
+	if entry.Group != "" {
+		fmt.Fprintf(out, "Group: %s\n", entry.Group)
+	}
+	if len(entry.Tags) > 0 {
+		fmt.Fprintf(out, "Tags: %s\n", strings.Join(entry.Tags, ", "))
+	}
+	if entry.Notes != "" {
+		fmt.Fprintf(out, "Notes: %s\n", entry.Notes)
+	}
+	if entry.Password != "" {
+		fmt.Fprintln(out, "Password: ********")
 	}
 }
 
@@ -322,6 +575,32 @@ func displayPath(path string, workingDir string) string {
 		return rel
 	}
 	return path
+}
+
+func splitCommand(input string) (string, string) {
+	fields := strings.Fields(input)
+	if len(fields) == 0 {
+		return "", ""
+	}
+	if len(fields) == 1 {
+		return strings.ToLower(fields[0]), ""
+	}
+	return strings.ToLower(fields[0]), fields[1]
+}
+
+func entryByNumber(entries []vault.Entry, value string) (vault.Entry, bool) {
+	index, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil || index < 1 || index > len(entries) {
+		return vault.Entry{}, false
+	}
+	return entries[index-1], true
+}
+
+func parseTags(input string) []string {
+	if strings.TrimSpace(input) == "" {
+		return nil
+	}
+	return strings.Split(input, ",")
 }
 
 func clearScreen(out io.Writer) {

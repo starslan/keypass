@@ -57,6 +57,50 @@ func TestRenderEntriesDoesNotPrintPasswords(t *testing.T) {
 	}
 }
 
+func TestRenderEntryDetailsMasksPassword(t *testing.T) {
+	var out bytes.Buffer
+	renderEntryDetails(&out, vault.Entry{
+		Title:    "GitHub",
+		Username: "dev",
+		Password: "super-secret",
+		Notes:    "recovery codes elsewhere",
+	})
+
+	rendered := out.String()
+	for _, want := range []string{"dev", "recovery codes elsewhere", "Password: ********"} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("rendered entry details missing %q: %s", want, rendered)
+		}
+	}
+	if strings.Contains(rendered, "super-secret") {
+		t.Fatalf("rendered entry details leaked password: %s", rendered)
+	}
+}
+
+func TestEntryCommandHelpers(t *testing.T) {
+	command, argument := splitCommand("edit 12")
+	if command != "edit" || argument != "12" {
+		t.Fatalf("splitCommand = (%q, %q), want (edit, 12)", command, argument)
+	}
+
+	entries := []vault.Entry{{ID: "entry-1"}, {ID: "entry-2"}}
+	entry, ok := entryByNumber(entries, "2")
+	if !ok || entry.ID != "entry-2" {
+		t.Fatalf("entryByNumber returned (%#v, %v), want entry-2", entry, ok)
+	}
+	if _, ok := entryByNumber(entries, "3"); ok {
+		t.Fatal("entryByNumber accepted an out-of-range number")
+	}
+}
+
+func TestParseTagsLeavesNormalizationToVault(t *testing.T) {
+	got := parseTags(" github, work ,")
+	want := []string{" github", " work ", ""}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("parseTags = %#v, want %#v", got, want)
+	}
+}
+
 func names(paths []string) []string {
 	result := make([]string, len(paths))
 	for i, path := range paths {
