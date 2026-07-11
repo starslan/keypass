@@ -81,7 +81,10 @@ type entryForm struct {
 	original vault.Entry
 }
 
-const entryLabelWidth = 12
+const (
+	createLabelWidth = 18
+	entryLabelWidth  = 12
+)
 
 type model struct {
 	ctx        context.Context
@@ -597,9 +600,9 @@ func (m model) updateEntryForm(msg tea.Msg, key tea.KeyPressMsg) (tea.Model, tea
 		m.clearEntryForm()
 		m.screen = m.previousScreen
 		return m, nil
-	case "tab":
+	case "tab", "down":
 		return m.moveEntryFocus(1)
-	case "shift+tab":
+	case "shift+tab", "up":
 		return m.moveEntryFocus(-1)
 	case "ctrl+s":
 		return m.submitEntry()
@@ -771,7 +774,7 @@ func (m *model) resizeInputs() {
 	m.searchInput.SetWidth(width)
 	m.unlockInput.SetWidth(width)
 	for i := range m.create.inputs {
-		m.create.inputs[i].SetWidth(width)
+		m.create.inputs[i].SetWidth(width - createLabelWidth - 1)
 	}
 	for i := range m.entry.inputs {
 		m.entry.inputs[i].SetWidth(width - entryLabelWidth - 1)
@@ -827,19 +830,24 @@ func (m model) View() tea.View {
 }
 
 var (
-	titleStyle      = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("86"))
-	subtleStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
-	selectedStyle   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("230")).Background(lipgloss.Color("62"))
-	errorStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("203"))
-	panelStyle      = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("63")).Padding(1, 2)
-	fieldLabelStyle = lipgloss.NewStyle().
-			Bold(true).
-			Foreground(lipgloss.Color("230")).
-			Background(lipgloss.Color("62")).
-			Width(entryLabelWidth).
-			PaddingLeft(1).
-			MarginRight(1)
+	titleStyle       = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("86"))
+	subtleStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
+	selectedStyle    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("230")).Background(lipgloss.Color("62"))
+	errorStyle       = lipgloss.NewStyle().Foreground(lipgloss.Color("203"))
+	panelStyle       = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("63")).Padding(1, 2)
+	createLabelStyle = newFieldLabelStyle(createLabelWidth)
+	entryLabelStyle  = newFieldLabelStyle(entryLabelWidth)
 )
+
+func newFieldLabelStyle(width int) lipgloss.Style {
+	return lipgloss.NewStyle().
+		Bold(true).
+		Foreground(lipgloss.Color("230")).
+		Background(lipgloss.Color("62")).
+		Width(width).
+		PaddingLeft(1).
+		MarginRight(1)
+}
 
 func (m model) render() string {
 	header := titleStyle.Render("keypass")
@@ -872,7 +880,7 @@ func (m model) render() string {
 	if status != "" {
 		status = "\n" + errorStyle.Render(status)
 	}
-	content := header + "\n\n" + panelStyle.Render(body) + status + "\n\n" + subtleStyle.Render(help)
+	content := header + "\n\n" + subtleStyle.Render(help) + "\n\n" + panelStyle.Render(body) + status
 	return content
 }
 
@@ -902,9 +910,13 @@ func (m model) viewCreate() (string, string) {
 	var b strings.Builder
 	b.WriteString(titleStyle.Render("Create vault") + "\n\n")
 	for i, input := range m.create.inputs {
-		b.WriteString(labels[i] + "\n" + input.View() + "\n\n")
+		b.WriteString(lipgloss.JoinHorizontal(
+			lipgloss.Top,
+			createLabelStyle.Render(labels[i]),
+			input.View(),
+		) + "\n\n")
 	}
-	return strings.TrimSpace(b.String()), "tab/shift+tab navigate • ctrl+s create • esc cancel"
+	return strings.TrimSpace(b.String()), "↑/↓ navigate • ctrl+s create • esc cancel"
 }
 
 func (m model) viewUnlock() (string, string) {
@@ -971,16 +983,16 @@ func (m model) viewEntryForm() (string, string) {
 	for i, input := range m.entry.inputs {
 		b.WriteString(lipgloss.JoinHorizontal(
 			lipgloss.Top,
-			fieldLabelStyle.Render(labels[i]),
+			entryLabelStyle.Render(labels[i]),
 			input.View(),
-		) + "\n")
+		) + "\n\n")
 	}
 	b.WriteString(lipgloss.JoinHorizontal(
 		lipgloss.Top,
-		fieldLabelStyle.Render("Notes"),
+		entryLabelStyle.Render("Notes"),
 		m.entry.notes.View(),
 	))
-	return strings.TrimSpace(b.String()), "tab/shift+tab navigate • ctrl+v paste • ctrl+s save • esc cancel"
+	return strings.TrimSpace(b.String()), "↑/↓ navigate • ctrl+v paste • ctrl+s save • esc cancel"
 }
 
 func (m model) viewDelete() (string, string) {

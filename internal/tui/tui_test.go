@@ -162,6 +162,33 @@ func TestCreateVaultValidationAndNoOverwrite(t *testing.T) {
 	}
 }
 
+func TestCreateVaultFormUsesInlineStyledLabelsAndRowSpacing(t *testing.T) {
+	m := newTestModel(t, t.TempDir(), &fakeStore{}, &fakeClipboard{})
+	m.beginCreate()
+	setCreateValues(&m, "personal.kpass", "Personal", "", "")
+
+	body, _ := m.viewCreate()
+	pathOnOneLine := false
+	nameOnOneLine := false
+	for _, line := range strings.Split(body, "\n") {
+		if strings.Contains(line, "Vault path") && strings.Contains(line, "personal.kpass") {
+			pathOnOneLine = true
+		}
+		if strings.Contains(line, "Vault name") && strings.Contains(line, "Personal") {
+			nameOnOneLine = true
+		}
+	}
+	if !pathOnOneLine || !nameOnOneLine {
+		t.Fatalf("create labels and values are not on the same lines: %q", body)
+	}
+	if !strings.Contains(body, createLabelStyle.Render("Vault path")) {
+		t.Fatalf("create label does not use the styled background: %q", body)
+	}
+	if !strings.Contains(body, "\n\n") {
+		t.Fatalf("create form rows have no spacing: %q", body)
+	}
+}
+
 func TestUnlockUsesGenericErrorAndDoesNotRenderPassword(t *testing.T) {
 	store := &fakeStore{loadErr: vaultcrypto.ErrDecrypt}
 	m := newTestModel(t, t.TempDir(), store, &fakeClipboard{})
@@ -316,6 +343,23 @@ func TestEntryFormAcceptsTerminalPasteWhenEditing(t *testing.T) {
 	}
 }
 
+func TestEntryFormNavigatesWithArrowKeys(t *testing.T) {
+	m := newTestModel(t, t.TempDir(), &fakeStore{}, &fakeClipboard{})
+	m.beginEntryForm(vault.Entry{}, false)
+
+	updated, _ := m.Update(key("down"))
+	m = updated.(model)
+	if m.entry.focused != 1 {
+		t.Fatalf("focused field after down = %d, want 1", m.entry.focused)
+	}
+
+	updated, _ = m.Update(key("up"))
+	m = updated.(model)
+	if m.entry.focused != 0 {
+		t.Fatalf("focused field after up = %d, want 0", m.entry.focused)
+	}
+}
+
 func TestEntryFormRendersLabelAndValueOnSameLine(t *testing.T) {
 	m := newTestModel(t, t.TempDir(), &fakeStore{}, &fakeClipboard{})
 	m.beginEntryForm(vault.Entry{Title: "Email", Notes: "Account notes"}, true)
@@ -333,6 +377,21 @@ func TestEntryFormRendersLabelAndValueOnSameLine(t *testing.T) {
 	}
 	if !titleOnOneLine || !notesOnOneLine {
 		t.Fatalf("labels and values are not on the same lines: %q", body)
+	}
+	if !strings.Contains(body, "\n\n") {
+		t.Fatalf("entry form rows have no spacing: %q", body)
+	}
+}
+
+func TestHelpRendersAbovePanel(t *testing.T) {
+	m := newTestModel(t, t.TempDir(), &fakeStore{}, &fakeClipboard{})
+	m.beginCreate()
+
+	rendered := m.render()
+	helpIndex := strings.Index(rendered, "↑/↓ navigate")
+	panelContentIndex := strings.Index(rendered, "Create vault")
+	if helpIndex < 0 || panelContentIndex < 0 || helpIndex > panelContentIndex {
+		t.Fatalf("help is not rendered above the panel: %q", rendered)
 	}
 }
 
