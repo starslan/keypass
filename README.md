@@ -6,13 +6,12 @@ It stores password entries in encrypted `.kpass` vault files. Vault contents are
 
 ## Status
 
-This project currently provides a terminal UI for opening existing vault files and managing entries inside them.
-
-Creating the first vault file from the UI is not implemented yet.
+This project provides a terminal UI for creating and opening vault files and managing entries inside them.
 
 ## Features
 
 - Open `.kpass` vault files from the current directory or by path
+- Create encrypted `.kpass` vault files from the terminal UI
 - Unlock vaults with a master password
 - List and search entries
 - View entry metadata without revealing passwords
@@ -54,7 +53,16 @@ You can:
 
 - enter a listed number to open a vault
 - type a vault path manually
+- type `n` or `new` to create a vault
 - type `q` to quit
+
+The vault creation wizard asks for:
+
+- a file path (relative paths are resolved from the current directory, and `.kpass` is added when no extension is provided)
+- a non-empty vault name
+- a non-empty master password and confirmation
+
+Existing files are never overwritten. Leave the vault path empty to return to the selection screen.
 
 After unlocking a vault, the entry browser supports:
 

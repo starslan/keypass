@@ -2,13 +2,143 @@ package tui
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"keypass/internal/storage"
 	"keypass/internal/vault"
 )
+
+func TestRunCreatesVaultFromUI(t *testing.T) {
+	dir := t.TempDir()
+	const masterPassword = "correct horse battery staple"
+	var out bytes.Buffer
+
+	err := Run(context.Background(), Config{
+		In:         strings.NewReader("new\nnested/personal\nPersonal Vault\n" + masterPassword + "\n" + masterPassword + "\nq\n"),
+		Out:        &out,
+		WorkingDir: dir,
+	})
+	if err != nil {
+		t.Fatalf("Run returned error: %v", err)
+	}
+
+	path := filepath.Join(dir, "nested", "personal.kpass")
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("created vault file Stat returned error: %v", err)
+	}
+	created, err := storage.Load(path, masterPassword)
+	if err != nil {
+		t.Fatalf("storage.Load created vault returned error: %v", err)
+	}
+	if created.Name != "Personal Vault" {
+		t.Fatalf("created vault name = %q, want %q", created.Name, "Personal Vault")
+	}
+	if entries := created.ListEntries(); len(entries) != 0 {
+		t.Fatalf("created vault has %d entries, want 0", len(entries))
+	}
+	if strings.Contains(out.String(), masterPassword) {
+		t.Fatal("UI output leaked the master password")
+	}
+}
+
+func TestRunRetriesEmptyAndMismatchedMasterPasswords(t *testing.T) {
+	dir := t.TempDir()
+	const (
+		rejectedPassword = "rejected-secret"
+		masterPassword   = "accepted-secret"
+	)
+	var out bytes.Buffer
+
+	err := Run(context.Background(), Config{
+		In: strings.NewReader(strings.Join([]string{
+			"n",
+			"retry-passwords",
+			"Retry Vault",
+			"",
+			rejectedPassword,
+			"different-secret",
+			masterPassword,
+			masterPassword,
+			"q",
+			"",
+		}, "\n")),
+		Out:        &out,
+		WorkingDir: dir,
+	})
+	if err != nil {
+		t.Fatalf("Run returned error: %v", err)
+	}
+
+	path := filepath.Join(dir, "retry-passwords.kpass")
+	if _, err := storage.Load(path, masterPassword); err != nil {
+		t.Fatalf("storage.Load created vault returned error: %v", err)
+	}
+	rendered := out.String()
+	for _, want := range []string{
+		"Master password cannot be empty.",
+		"Master passwords do not match.",
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("UI output missing %q: %s", want, rendered)
+		}
+	}
+	for _, secret := range []string{rejectedPassword, "different-secret", masterPassword} {
+		if strings.Contains(rendered, secret) {
+			t.Fatalf("UI output leaked a master password: %s", rendered)
+		}
+	}
+}
+
+func TestRunRefusesToOverwriteExistingVault(t *testing.T) {
+	dir := t.TempDir()
+	existingPath := filepath.Join(dir, "existing.kpass")
+	original := []byte("do not overwrite")
+	if err := os.WriteFile(existingPath, original, 0o600); err != nil {
+		t.Fatalf("WriteFile existing vault returned error: %v", err)
+	}
+	const masterPassword = "new-vault-secret"
+	var out bytes.Buffer
+
+	err := Run(context.Background(), Config{
+		In: strings.NewReader(strings.Join([]string{
+			"n",
+			"existing.kpass",
+			"created-instead",
+			"New Vault",
+			masterPassword,
+			masterPassword,
+			"q",
+			"",
+		}, "\n")),
+		Out:        &out,
+		WorkingDir: dir,
+	})
+	if err != nil {
+		t.Fatalf("Run returned error: %v", err)
+	}
+
+	got, err := os.ReadFile(existingPath)
+	if err != nil {
+		t.Fatalf("ReadFile existing vault returned error: %v", err)
+	}
+	if !bytes.Equal(got, original) {
+		t.Fatalf("existing vault was modified: got %q, want %q", got, original)
+	}
+	if _, err := storage.Load(filepath.Join(dir, "created-instead.kpass"), masterPassword); err != nil {
+		t.Fatalf("storage.Load fallback vault returned error: %v", err)
+	}
+	rendered := out.String()
+	if !strings.Contains(rendered, "A file already exists at that vault path.") {
+		t.Fatalf("UI output missing existing-file error: %s", rendered)
+	}
+	if strings.Contains(rendered, masterPassword) {
+		t.Fatal("UI output leaked the master password")
+	}
+}
 
 func TestDiscoverVaultFilesReturnsCurrentDirectoryVaults(t *testing.T) {
 	dir := t.TempDir()

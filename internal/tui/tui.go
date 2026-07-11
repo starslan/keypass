@@ -7,11 +7,11 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
+
+	"golang.org/x/term"
 
 	"keypass/internal/clipboard"
 	vaultcrypto "keypass/internal/crypto"
@@ -38,23 +38,26 @@ func Run(ctx context.Context, config Config) error {
 			return err
 		}
 
-		vaultPath, err := ui.selectVault()
+		selection, err := ui.selectVault()
 		if err != nil {
 			return err
 		}
-		if vaultPath == "" {
+		if selection == nil {
 			return nil
 		}
 
-		session, err := ui.unlockVault(vaultPath)
-		if err != nil {
-			return err
+		session := selection.session
+		if session == nil {
+			session, err = ui.unlockVault(selection.path)
+			if err != nil {
+				return err
+			}
 		}
 		if session == nil {
 			continue
 		}
 
-		switchVault, err := ui.browseEntries(ctx, session.openedVault, vaultPath, session.masterPassword)
+		switchVault, err := ui.browseEntries(ctx, session.openedVault, selection.path, session.masterPassword)
 		if err != nil {
 			return err
 		}
@@ -74,6 +77,11 @@ type ui struct {
 type unlockedVault struct {
 	openedVault    *vault.Vault
 	masterPassword string
+}
+
+type vaultSelection struct {
+	path    string
+	session *unlockedVault
 }
 
 func newUI(config Config) (*ui, error) {
@@ -102,7 +110,7 @@ func newUI(config Config) (*ui, error) {
 	}, nil
 }
 
-func (u *ui) selectVault() (string, error) {
+func (u *ui) selectVault() (*vaultSelection, error) {
 	for {
 		clearScreen(u.out)
 		fmt.Fprintln(u.out, "keypass")
@@ -111,7 +119,7 @@ func (u *ui) selectVault() (string, error) {
 
 		paths, err := discoverVaultFiles(u.workingDir)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		for i, path := range paths {
 			fmt.Fprintf(u.out, "%d. %s\n", i+1, displayPath(path, u.workingDir))
@@ -121,25 +129,35 @@ func (u *ui) selectVault() (string, error) {
 		}
 
 		fmt.Fprintln(u.out)
-		fmt.Fprintln(u.out, "Enter a number, type a vault path, or q to quit.")
+		fmt.Fprintln(u.out, "Enter a number, type a vault path, n/new to create, or q to quit.")
 		answer, err := u.prompt("> ")
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		answer = strings.TrimSpace(answer)
 		if answer == "" && len(paths) == 1 {
-			return paths[0], nil
+			return &vaultSelection{path: paths[0]}, nil
 		}
 		if isQuit(answer) {
-			return "", nil
+			return nil, nil
+		}
+		if strings.EqualFold(answer, "n") || strings.EqualFold(answer, "new") {
+			selection, err := u.createVault()
+			if err != nil {
+				return nil, err
+			}
+			if selection != nil {
+				return selection, nil
+			}
+			continue
 		}
 		if index, err := strconv.Atoi(answer); err == nil {
 			if index >= 1 && index <= len(paths) {
-				return paths[index-1], nil
+				return &vaultSelection{path: paths[index-1]}, nil
 			}
 			fmt.Fprintln(u.out, "Invalid vault number.")
 			if err := u.wait(); err != nil {
-				return "", err
+				return nil, err
 			}
 			continue
 		}
@@ -148,19 +166,102 @@ func (u *ui) selectVault() (string, error) {
 		if err != nil {
 			fmt.Fprintln(u.out, err)
 			if err := u.wait(); err != nil {
-				return "", err
+				return nil, err
 			}
 			continue
 		}
 		if _, err := os.Stat(path); err != nil {
 			fmt.Fprintf(u.out, "Cannot open vault path: %v\n", err)
 			if err := u.wait(); err != nil {
-				return "", err
+				return nil, err
 			}
 			continue
 		}
-		return path, nil
+		return &vaultSelection{path: path}, nil
 	}
+}
+
+func (u *ui) createVault() (*vaultSelection, error) {
+	clearScreen(u.out)
+	fmt.Fprintln(u.out, "Create vault")
+	fmt.Fprintln(u.out, "Leave the path empty to go back.")
+	fmt.Fprintln(u.out)
+
+	var path string
+	for {
+		answer, err := u.prompt("Vault path: ")
+		if err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(answer) == "" {
+			return nil, nil
+		}
+
+		path, err = normalizeNewVaultPath(answer, u.workingDir)
+		if err != nil {
+			fmt.Fprintf(u.out, "Invalid vault path: %v\n", err)
+			continue
+		}
+		if _, err := os.Stat(path); err == nil {
+			fmt.Fprintln(u.out, "A file already exists at that vault path.")
+			continue
+		} else if !errors.Is(err, os.ErrNotExist) {
+			fmt.Fprintf(u.out, "Cannot use vault path: %v\n", err)
+			continue
+		}
+		break
+	}
+
+	var name string
+	for {
+		answer, err := u.prompt("Vault name: ")
+		if err != nil {
+			return nil, err
+		}
+		name = strings.TrimSpace(answer)
+		if name != "" {
+			break
+		}
+		fmt.Fprintln(u.out, "Vault name cannot be empty.")
+	}
+
+	var masterPassword string
+	for {
+		password, err := u.promptPassword("Master password: ")
+		if err != nil {
+			return nil, err
+		}
+		if password == "" {
+			fmt.Fprintln(u.out, "Master password cannot be empty.")
+			continue
+		}
+		confirmation, err := u.promptPassword("Confirm master password: ")
+		if err != nil {
+			return nil, err
+		}
+		if password != confirmation {
+			fmt.Fprintln(u.out, "Master passwords do not match.")
+			continue
+		}
+		masterPassword = password
+		break
+	}
+
+	createdVault, err := vault.New(name)
+	if err != nil {
+		return nil, err
+	}
+	if err := storage.Save(path, createdVault, masterPassword); err != nil {
+		return nil, err
+	}
+
+	return &vaultSelection{
+		path: path,
+		session: &unlockedVault{
+			openedVault:    createdVault,
+			masterPassword: masterPassword,
+		},
+	}, nil
 }
 
 func (u *ui) unlockVault(path string) (*unlockedVault, error) {
@@ -511,17 +612,14 @@ func (u *ui) prompt(label string) (string, error) {
 
 func (u *ui) promptPassword(label string) (string, error) {
 	inFile, inOK := u.in.(*os.File)
-	if inOK && runtime.GOOS != "windows" && setTerminalEcho(inFile, false) == nil {
-		defer func() {
-			_ = setTerminalEcho(inFile, true)
-		}()
+	if inOK && term.IsTerminal(int(inFile.Fd())) {
 		fmt.Fprint(u.out, label)
-		password, err := u.reader.ReadString('\n')
+		password, err := term.ReadPassword(int(inFile.Fd()))
 		fmt.Fprintln(u.out)
 		if err != nil {
 			return "", err
 		}
-		return strings.TrimRight(password, "\r\n"), nil
+		return string(password), nil
 	}
 
 	return u.prompt(label)
@@ -570,6 +668,17 @@ func normalizeVaultPath(path string, workingDir string) (string, error) {
 	return filepath.Clean(path), nil
 }
 
+func normalizeNewVaultPath(path string, workingDir string) (string, error) {
+	path, err := normalizeVaultPath(path, workingDir)
+	if err != nil {
+		return "", err
+	}
+	if filepath.Ext(path) == "" {
+		path += ".kpass"
+	}
+	return path, nil
+}
+
 func displayPath(path string, workingDir string) string {
 	if rel, err := filepath.Rel(workingDir, path); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
 		return rel
@@ -609,14 +718,4 @@ func clearScreen(out io.Writer) {
 
 func isQuit(input string) bool {
 	return strings.EqualFold(strings.TrimSpace(input), "q") || strings.EqualFold(strings.TrimSpace(input), "quit")
-}
-
-func setTerminalEcho(in *os.File, enabled bool) error {
-	mode := "-echo"
-	if enabled {
-		mode = "echo"
-	}
-	cmd := exec.Command("stty", mode)
-	cmd.Stdin = in
-	return cmd.Run()
 }
