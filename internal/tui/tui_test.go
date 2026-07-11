@@ -316,6 +316,26 @@ func TestEntryFormAcceptsTerminalPasteWhenEditing(t *testing.T) {
 	}
 }
 
+func TestEntryFormRendersLabelAndValueOnSameLine(t *testing.T) {
+	m := newTestModel(t, t.TempDir(), &fakeStore{}, &fakeClipboard{})
+	m.beginEntryForm(vault.Entry{Title: "Email", Notes: "Account notes"}, true)
+
+	body, _ := m.viewEntryForm()
+	titleOnOneLine := false
+	notesOnOneLine := false
+	for _, line := range strings.Split(body, "\n") {
+		if strings.Contains(line, "Title") && strings.Contains(line, "Email") {
+			titleOnOneLine = true
+		}
+		if strings.Contains(line, "Notes") && strings.Contains(line, "Account notes") {
+			notesOnOneLine = true
+		}
+	}
+	if !titleOnOneLine || !notesOnOneLine {
+		t.Fatalf("labels and values are not on the same lines: %q", body)
+	}
+}
+
 func TestWindowResizeAndSessionClear(t *testing.T) {
 	m := newTestModel(t, t.TempDir(), &fakeStore{}, &fakeClipboard{})
 	m.openedVault = mustVault(t, "Vault")

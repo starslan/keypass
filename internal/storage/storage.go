@@ -1,6 +1,8 @@
 package storage
 
 import (
+	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"os"
@@ -13,11 +15,21 @@ import (
 )
 
 const (
-	fileFormat  = "keypass-vault"
-	fileVersion = 1
+	fileVersion = uint16(1)
+
+	saltSize          = 16
+	nonceSize         = 12
+	binaryHeaderSize  = 8 + 2 + 4 + 4 + 1 + 1 + saltSize + nonceSize + 8
+	minKDFMemory      = 8 * 1024
+	maxKDFTime        = 10
+	maxKDFMemory      = 256 * 1024
+	maxKDFThreads     = 64
+	aes256KeySize     = 32
+	minCiphertextSize = 16
 )
 
 var (
+	fileMagic             = [8]byte{'K', 'P', 'A', 'S', 'S', 0, '\r', '\n'}
 	ErrInvalidPath        = errors.New("invalid vault path")
 	ErrInvalidVaultFile   = errors.New("invalid vault file")
 	ErrUnsupportedVersion = errors.New("unsupported vault file version")
@@ -62,24 +74,16 @@ func (s FileStore) Save(path string, v *vault.Vault, masterPassword string) erro
 	if params.Algorithm == "" {
 		params = vaultcrypto.DefaultKDFParams()
 	}
+	params.Salt = nil
 	sealed, err := vaultcrypto.EncryptWithParams(plaintext, masterPassword, params)
 	if err != nil {
 		return err
 	}
 
-	file := vaultFile{
-		Format:     fileFormat,
-		Version:    fileVersion,
-		Crypto:     sealed,
-		Ciphertext: sealed.Ciphertext,
-	}
-	file.Crypto.Ciphertext = nil
-
-	encoded, err := json.MarshalIndent(file, "", "  ")
+	encoded, err := encodeVaultFile(sealed)
 	if err != nil {
 		return err
 	}
-	encoded = append(encoded, '\n')
 
 	return writeFileAtomic(path, encoded, 0o600)
 }
@@ -96,19 +100,11 @@ func (s FileStore) Load(path string, masterPassword string) (*vault.Vault, error
 		return nil, err
 	}
 
-	var file vaultFile
-	if err := json.Unmarshal(encoded, &file); err != nil {
-		return nil, ErrInvalidVaultFile
+	payload, err := decodeVaultFile(encoded)
+	if err != nil {
+		return nil, err
 	}
-	if file.Format != fileFormat {
-		return nil, ErrInvalidVaultFile
-	}
-	if file.Version != fileVersion || file.Crypto.Version != vaultcrypto.PayloadVersion {
-		return nil, ErrUnsupportedVersion
-	}
-
-	file.Crypto.Ciphertext = file.Ciphertext
-	plaintext, err := vaultcrypto.Decrypt(file.Crypto, masterPassword)
+	plaintext, err := vaultcrypto.Decrypt(payload, masterPassword)
 	if err != nil {
 		return nil, err
 	}
@@ -126,11 +122,92 @@ func (s FileStore) Load(path string, masterPassword string) (*vault.Vault, error
 	return &v, nil
 }
 
-type vaultFile struct {
-	Format     string                       `json:"format"`
-	Version    int                          `json:"version"`
-	Crypto     vaultcrypto.EncryptedPayload `json:"crypto"`
-	Ciphertext []byte                       `json:"payload"`
+func encodeVaultFile(payload vaultcrypto.EncryptedPayload) ([]byte, error) {
+	if !validPayloadMetadata(payload) || len(payload.Ciphertext) < minCiphertextSize {
+		return nil, vaultcrypto.ErrInvalidPayload
+	}
+
+	if len(payload.Ciphertext) > int(^uint(0)>>1)-binaryHeaderSize {
+		return nil, vaultcrypto.ErrInvalidPayload
+	}
+
+	encoded := make([]byte, binaryHeaderSize+len(payload.Ciphertext))
+	offset := copy(encoded, fileMagic[:])
+	binary.BigEndian.PutUint16(encoded[offset:], fileVersion)
+	offset += 2
+	binary.BigEndian.PutUint32(encoded[offset:], payload.KDF.Time)
+	offset += 4
+	binary.BigEndian.PutUint32(encoded[offset:], payload.KDF.Memory)
+	offset += 4
+	encoded[offset] = payload.KDF.Threads
+	encoded[offset+1] = byte(payload.KDF.KeyLength)
+	offset += 2
+	offset += copy(encoded[offset:], payload.KDF.Salt)
+	offset += copy(encoded[offset:], payload.Nonce)
+	binary.BigEndian.PutUint64(encoded[offset:], uint64(len(payload.Ciphertext)))
+	offset += 8
+	copy(encoded[offset:], payload.Ciphertext)
+	return encoded, nil
+}
+
+func decodeVaultFile(encoded []byte) (vaultcrypto.EncryptedPayload, error) {
+	if len(encoded) < len(fileMagic) || !bytes.Equal(encoded[:len(fileMagic)], fileMagic[:]) {
+		return vaultcrypto.EncryptedPayload{}, ErrInvalidVaultFile
+	}
+	if len(encoded) < binaryHeaderSize {
+		return vaultcrypto.EncryptedPayload{}, ErrInvalidVaultFile
+	}
+
+	offset := len(fileMagic)
+	version := binary.BigEndian.Uint16(encoded[offset:])
+	offset += 2
+	if version != fileVersion {
+		return vaultcrypto.EncryptedPayload{}, ErrUnsupportedVersion
+	}
+
+	params := vaultcrypto.KDFParams{
+		Algorithm: vaultcrypto.KDFArgon2id,
+		Time:      binary.BigEndian.Uint32(encoded[offset:]),
+		Memory:    binary.BigEndian.Uint32(encoded[offset+4:]),
+		Threads:   encoded[offset+8],
+		KeyLength: uint32(encoded[offset+9]),
+	}
+	offset += 10
+	params.Salt = append([]byte(nil), encoded[offset:offset+saltSize]...)
+	offset += saltSize
+	nonce := append([]byte(nil), encoded[offset:offset+nonceSize]...)
+	offset += nonceSize
+
+	ciphertextLength := binary.BigEndian.Uint64(encoded[offset:])
+	offset += 8
+	if ciphertextLength < minCiphertextSize || ciphertextLength != uint64(len(encoded)-offset) {
+		return vaultcrypto.EncryptedPayload{}, ErrInvalidVaultFile
+	}
+
+	payload := vaultcrypto.EncryptedPayload{
+		Version:    vaultcrypto.PayloadVersion,
+		KDF:        params,
+		AEAD:       vaultcrypto.AEADAESGCM,
+		Nonce:      nonce,
+		Ciphertext: append([]byte(nil), encoded[offset:]...),
+	}
+	if !validPayloadMetadata(payload) {
+		return vaultcrypto.EncryptedPayload{}, ErrInvalidVaultFile
+	}
+	return payload, nil
+}
+
+func validPayloadMetadata(payload vaultcrypto.EncryptedPayload) bool {
+	params := payload.KDF
+	return payload.Version == vaultcrypto.PayloadVersion &&
+		payload.AEAD == vaultcrypto.AEADAESGCM &&
+		params.Algorithm == vaultcrypto.KDFArgon2id &&
+		params.Time > 0 && params.Time <= maxKDFTime &&
+		params.Memory >= minKDFMemory && params.Memory <= maxKDFMemory &&
+		params.Threads > 0 && params.Threads <= maxKDFThreads &&
+		params.KeyLength == aes256KeySize &&
+		len(params.Salt) == saltSize &&
+		len(payload.Nonce) == nonceSize
 }
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {

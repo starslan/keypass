@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"charm.land/bubbles/v2/spinner"
-	"charm.land/bubbles/v2/textarea"
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
@@ -75,12 +74,14 @@ type createForm struct {
 
 type entryForm struct {
 	inputs   []textinput.Model
-	notes    textarea.Model
+	notes    textinput.Model
 	focused  int
 	editing  bool
 	entryID  string
 	original vault.Entry
 }
+
+const entryLabelWidth = 12
 
 type model struct {
 	ctx        context.Context
@@ -579,10 +580,8 @@ func newEntryForm(entry vault.Entry, editing bool) entryForm {
 		}
 		inputs[i].SetValue(values[i])
 	}
-	notes := textarea.New()
-	notes.Placeholder = "Notes"
+	notes := newInput("Notes")
 	notes.SetValue(entry.Notes)
-	notes.SetHeight(4)
 	return entryForm{
 		inputs:   inputs,
 		notes:    notes,
@@ -775,10 +774,10 @@ func (m *model) resizeInputs() {
 		m.create.inputs[i].SetWidth(width)
 	}
 	for i := range m.entry.inputs {
-		m.entry.inputs[i].SetWidth(width)
+		m.entry.inputs[i].SetWidth(width - entryLabelWidth - 1)
 	}
 	if len(m.entry.inputs) > 0 {
-		m.entry.notes.SetWidth(width)
+		m.entry.notes.SetWidth(width - entryLabelWidth - 1)
 	}
 }
 
@@ -828,11 +827,18 @@ func (m model) View() tea.View {
 }
 
 var (
-	titleStyle    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("86"))
-	subtleStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
-	selectedStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("230")).Background(lipgloss.Color("62"))
-	errorStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("203"))
-	panelStyle    = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("63")).Padding(1, 2)
+	titleStyle      = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("86"))
+	subtleStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
+	selectedStyle   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("230")).Background(lipgloss.Color("62"))
+	errorStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("203"))
+	panelStyle      = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("63")).Padding(1, 2)
+	fieldLabelStyle = lipgloss.NewStyle().
+			Bold(true).
+			Foreground(lipgloss.Color("230")).
+			Background(lipgloss.Color("62")).
+			Width(entryLabelWidth).
+			PaddingLeft(1).
+			MarginRight(1)
 )
 
 func (m model) render() string {
@@ -963,9 +969,17 @@ func (m model) viewEntryForm() (string, string) {
 	var b strings.Builder
 	b.WriteString(titleStyle.Render(action) + "\n\n")
 	for i, input := range m.entry.inputs {
-		b.WriteString(labels[i] + "\n" + input.View() + "\n")
+		b.WriteString(lipgloss.JoinHorizontal(
+			lipgloss.Top,
+			fieldLabelStyle.Render(labels[i]),
+			input.View(),
+		) + "\n")
 	}
-	b.WriteString("Notes\n" + m.entry.notes.View())
+	b.WriteString(lipgloss.JoinHorizontal(
+		lipgloss.Top,
+		fieldLabelStyle.Render("Notes"),
+		m.entry.notes.View(),
+	))
 	return strings.TrimSpace(b.String()), "tab/shift+tab navigate • ctrl+v paste • ctrl+s save • esc cancel"
 }
 
