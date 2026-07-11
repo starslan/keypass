@@ -1,6 +1,6 @@
 # keypass
 
-`keypass` is a minimal console password manager written in Go.
+`keypass` is a fullscreen terminal password manager written in Go.
 
 It stores password entries in encrypted `.kpass` vault files. Vault contents are encrypted with a master password using Argon2id key derivation and AES-256-GCM authenticated encryption.
 
@@ -47,34 +47,39 @@ go test ./...
 
 ## Usage
 
-When started, `keypass` scans the current directory for `.kpass` files.
+When started, `keypass` opens a fullscreen TUI and scans the current directory for `.kpass` files.
 
-You can:
+On the vault screen:
 
-- enter a listed number to open a vault
-- type a vault path manually
-- type `n` or `new` to create a vault
-- type `q` to quit
+- `↑`/`↓` or `j`/`k` - select a vault
+- `Enter` - unlock the selected vault
+- `n` - create a vault
+- `o` - open a vault by path
+- `r` - refresh the vault list
+- `q` - quit
 
-The vault creation wizard asks for:
+The vault creation form asks for:
 
 - a file path (relative paths are resolved from the current directory, and `.kpass` is added when no extension is provided)
 - a non-empty vault name
 - a non-empty master password and confirmation
 
-Existing files are never overwritten. Leave the vault path empty to return to the selection screen.
+Use `Tab`/`Shift+Tab` to move between fields, `Ctrl+S` to create the vault, and `Esc` to cancel. Existing files are never overwritten.
 
 After unlocking a vault, the entry browser supports:
 
-- `number` - view an entry
-- `n` or `new` - create an entry
-- `e N` or `edit N` - edit entry number `N`
-- `d N`, `delete N`, or `rm N` - delete entry number `N`
-- `c N` or `copy N` - copy entry password
-- `/query` - search entries
-- empty input - clear search
+- `↑`/`↓` or `j`/`k` - select an entry
+- `Enter` - view entry details
+- `n` - create an entry
+- `e` - edit the selected entry
+- `d` - delete the selected entry
+- `c` - copy the selected entry password
+- `/` - search entries
+- `Esc` - close search or clear the active filter
 - `s` - switch vault
 - `q` - quit
+
+Entry forms use `Tab`/`Shift+Tab` for navigation, `Ctrl+V` to paste the system clipboard into the active field, `Ctrl+S` to save, and `Esc` to cancel. Master passwords and entry passwords are masked while typing and are never shown in lists or detail views.
 
 ## Vault Data Model
 

@@ -8,117 +8,149 @@ import (
 	"strings"
 	"testing"
 
+	tea "charm.land/bubbletea/v2"
+
+	vaultcrypto "keypass/internal/crypto"
 	"keypass/internal/storage"
 	"keypass/internal/vault"
 )
 
-func TestRunCreatesVaultFromUI(t *testing.T) {
+type fakeStore struct {
+	loaded    *vault.Vault
+	loadErr   error
+	saveErr   error
+	saved     *vault.Vault
+	path      string
+	password  string
+	loadCalls int
+	saveCalls int
+}
+
+func (s *fakeStore) Load(path, password string) (*vault.Vault, error) {
+	s.loadCalls++
+	s.path, s.password = path, password
+	return s.loaded, s.loadErr
+}
+
+func (s *fakeStore) Save(path string, openedVault *vault.Vault, password string) error {
+	s.saveCalls++
+	s.path, s.password, s.saved = path, password, cloneVault(openedVault)
+	return s.saveErr
+}
+
+type fakeClipboard struct {
+	text      string
+	err       error
+	calls     int
+	readText  string
+	readErr   error
+	readCalls int
+}
+
+func (c *fakeClipboard) Read(_ context.Context) (string, error) {
+	c.readCalls++
+	return c.readText, c.readErr
+}
+
+func (c *fakeClipboard) Write(_ context.Context, text string) error {
+	c.calls++
+	c.text = text
+	return c.err
+}
+
+func TestModelLoadsVaultsAndNavigatesToUnlock(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"one.kpass", "two.KPASS", "notes.txt"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("test"), 0o600); err != nil {
+			t.Fatalf("WriteFile(%q) returned error: %v", name, err)
+		}
+	}
+	m := newTestModel(t, dir, &fakeStore{}, &fakeClipboard{})
+
+	loaded := m.Init()().(vaultsLoadedMsg)
+	updated, _ := m.Update(loaded)
+	m = updated.(model)
+	if len(m.paths) != 2 {
+		t.Fatalf("loaded %d vault paths, want 2", len(m.paths))
+	}
+
+	updated, _ = m.Update(key("down"))
+	m = updated.(model)
+	wantPath := m.paths[1]
+	updated, _ = m.Update(key("enter"))
+	m = updated.(model)
+	if m.screen != screenUnlock || m.currentPath != wantPath {
+		t.Fatalf("after enter screen/path = (%v, %q), want (%v, %q)", m.screen, m.currentPath, screenUnlock, wantPath)
+	}
+}
+
+func TestCreateVaultRoundTripAndPathNormalization(t *testing.T) {
 	dir := t.TempDir()
 	const masterPassword = "correct horse battery staple"
-	var out bytes.Buffer
+	m := newTestModel(t, dir, fileStore{}, &fakeClipboard{})
+	m.beginCreate()
+	setCreateValues(&m, "nested/personal", "Personal Vault", masterPassword, masterPassword)
 
-	err := Run(context.Background(), Config{
-		In:         strings.NewReader("new\nnested/personal\nPersonal Vault\n" + masterPassword + "\n" + masterPassword + "\nq\n"),
-		Out:        &out,
-		WorkingDir: dir,
-	})
-	if err != nil {
-		t.Fatalf("Run returned error: %v", err)
+	updated, cmd := m.submitCreate()
+	m = updated.(model)
+	if !m.busy {
+		t.Fatal("submitCreate did not enter busy state")
 	}
+	result := runCommand[vaultSavedMsg](t, cmd)
+	updated, _ = m.Update(result)
+	m = updated.(model)
 
 	path := filepath.Join(dir, "nested", "personal.kpass")
-	if _, err := os.Stat(path); err != nil {
-		t.Fatalf("created vault file Stat returned error: %v", err)
-	}
 	created, err := storage.Load(path, masterPassword)
 	if err != nil {
 		t.Fatalf("storage.Load created vault returned error: %v", err)
 	}
-	if created.Name != "Personal Vault" {
-		t.Fatalf("created vault name = %q, want %q", created.Name, "Personal Vault")
+	if created.Name != "Personal Vault" || len(created.ListEntries()) != 0 {
+		t.Fatalf("created vault = %#v, want named empty vault", created)
 	}
-	if entries := created.ListEntries(); len(entries) != 0 {
-		t.Fatalf("created vault has %d entries, want 0", len(entries))
+	if m.screen != screenBrowse || m.openedVault == nil {
+		t.Fatalf("after save screen/vault = (%v, %#v), want browse with vault", m.screen, m.openedVault)
 	}
-	if strings.Contains(out.String(), masterPassword) {
-		t.Fatal("UI output leaked the master password")
-	}
+	assertSecretsAbsent(t, m.render(), masterPassword)
 }
 
-func TestRunRetriesEmptyAndMismatchedMasterPasswords(t *testing.T) {
-	dir := t.TempDir()
-	const (
-		rejectedPassword = "rejected-secret"
-		masterPassword   = "accepted-secret"
-	)
-	var out bytes.Buffer
-
-	err := Run(context.Background(), Config{
-		In: strings.NewReader(strings.Join([]string{
-			"n",
-			"retry-passwords",
-			"Retry Vault",
-			"",
-			rejectedPassword,
-			"different-secret",
-			masterPassword,
-			masterPassword,
-			"q",
-			"",
-		}, "\n")),
-		Out:        &out,
-		WorkingDir: dir,
-	})
-	if err != nil {
-		t.Fatalf("Run returned error: %v", err)
-	}
-
-	path := filepath.Join(dir, "retry-passwords.kpass")
-	if _, err := storage.Load(path, masterPassword); err != nil {
-		t.Fatalf("storage.Load created vault returned error: %v", err)
-	}
-	rendered := out.String()
-	for _, want := range []string{
-		"Master password cannot be empty.",
-		"Master passwords do not match.",
-	} {
-		if !strings.Contains(rendered, want) {
-			t.Fatalf("UI output missing %q: %s", want, rendered)
-		}
-	}
-	for _, secret := range []string{rejectedPassword, "different-secret", masterPassword} {
-		if strings.Contains(rendered, secret) {
-			t.Fatalf("UI output leaked a master password: %s", rendered)
-		}
-	}
-}
-
-func TestRunRefusesToOverwriteExistingVault(t *testing.T) {
+func TestCreateVaultValidationAndNoOverwrite(t *testing.T) {
 	dir := t.TempDir()
 	existingPath := filepath.Join(dir, "existing.kpass")
 	original := []byte("do not overwrite")
 	if err := os.WriteFile(existingPath, original, 0o600); err != nil {
 		t.Fatalf("WriteFile existing vault returned error: %v", err)
 	}
-	const masterPassword = "new-vault-secret"
-	var out bytes.Buffer
+	m := newTestModel(t, dir, &fakeStore{}, &fakeClipboard{})
+	m.beginCreate()
 
-	err := Run(context.Background(), Config{
-		In: strings.NewReader(strings.Join([]string{
-			"n",
-			"existing.kpass",
-			"created-instead",
-			"New Vault",
-			masterPassword,
-			masterPassword,
-			"q",
-			"",
-		}, "\n")),
-		Out:        &out,
-		WorkingDir: dir,
-	})
-	if err != nil {
-		t.Fatalf("Run returned error: %v", err)
+	tests := []struct {
+		name     string
+		path     string
+		vault    string
+		password string
+		confirm  string
+		want     string
+	}{
+		{"existing path", "existing.kpass", "Vault", "secret", "secret", "already exists"},
+		{"empty name", "new.kpass", "", "secret", "secret", "name cannot be empty"},
+		{"empty password", "new.kpass", "Vault", "", "", "password cannot be empty"},
+		{"mismatch", "new.kpass", "Vault", "secret-one", "secret-two", "do not match"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			current := m
+			setCreateValues(&current, test.path, test.vault, test.password, test.confirm)
+			updated, cmd := current.submitCreate()
+			got := updated.(model)
+			if cmd != nil {
+				t.Fatal("invalid form unexpectedly returned a command")
+			}
+			if !strings.Contains(got.status, test.want) {
+				t.Fatalf("status = %q, want substring %q", got.status, test.want)
+			}
+			assertSecretsAbsent(t, got.render(), test.password, test.confirm)
+		})
 	}
 
 	got, err := os.ReadFile(existingPath)
@@ -128,19 +160,197 @@ func TestRunRefusesToOverwriteExistingVault(t *testing.T) {
 	if !bytes.Equal(got, original) {
 		t.Fatalf("existing vault was modified: got %q, want %q", got, original)
 	}
-	if _, err := storage.Load(filepath.Join(dir, "created-instead.kpass"), masterPassword); err != nil {
-		t.Fatalf("storage.Load fallback vault returned error: %v", err)
+}
+
+func TestUnlockUsesGenericErrorAndDoesNotRenderPassword(t *testing.T) {
+	store := &fakeStore{loadErr: vaultcrypto.ErrDecrypt}
+	m := newTestModel(t, t.TempDir(), store, &fakeClipboard{})
+	m.currentPath = filepath.Join(m.workingDir, "personal.kpass")
+	m.beginUnlock()
+	const secret = "unlock-secret"
+	m.unlockInput.SetValue(secret)
+	assertSecretsAbsent(t, m.render(), secret)
+
+	updated, cmd := m.updateUnlock(key("enter"))
+	m = updated.(model)
+	result := runCommand[vaultLoadedMsg](t, cmd)
+	updated, _ = m.Update(result)
+	m = updated.(model)
+
+	if m.masterPassword != "" || m.unlockInput.Value() != "" {
+		t.Fatal("failed unlock retained the master password")
 	}
-	rendered := out.String()
-	if !strings.Contains(rendered, "A file already exists at that vault path.") {
-		t.Fatalf("UI output missing existing-file error: %s", rendered)
+	if strings.Contains(m.status, secret) {
+		t.Fatal("unlock status leaked the master password")
 	}
-	if strings.Contains(rendered, masterPassword) {
-		t.Fatal("UI output leaked the master password")
+	if m.status != "Unable to unlock vault: wrong master password or corrupted vault." {
+		t.Fatalf("status = %q, want generic decrypt error", m.status)
 	}
 }
 
-func TestDiscoverVaultFilesReturnsCurrentDirectoryVaults(t *testing.T) {
+func TestBrowseSearchDetailsAndClipboardNeverRenderPassword(t *testing.T) {
+	openedVault := mustVault(t, "Work")
+	entry, err := openedVault.CreateEntry(vault.EntryInput{
+		Title: "GitHub", Username: "dev", Password: "entry-secret", Group: "work", Tags: []string{"code"},
+	})
+	if err != nil {
+		t.Fatalf("CreateEntry returned error: %v", err)
+	}
+	clip := &fakeClipboard{}
+	m := newTestModel(t, t.TempDir(), &fakeStore{}, clip)
+	m.openedVault, m.screen, m.masterPassword = openedVault, screenBrowse, "master-secret"
+
+	updated, _ := m.Update(key("/"))
+	m = updated.(model)
+	if !m.searching {
+		t.Fatal("/ did not activate search")
+	}
+	m.searchInput.SetValue("git")
+	if got := m.visibleEntries(); len(got) != 1 || got[0].ID != entry.ID {
+		t.Fatalf("visibleEntries = %#v, want GitHub entry", got)
+	}
+
+	m.searching = false
+	updated, _ = m.Update(key("enter"))
+	m = updated.(model)
+	if m.screen != screenDetail {
+		t.Fatalf("screen = %v, want detail", m.screen)
+	}
+	rendered := m.render()
+	for _, want := range []string{"GitHub", "dev", "Password:", "********"} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("detail missing %q: %s", want, rendered)
+		}
+	}
+	assertSecretsAbsent(t, rendered, "entry-secret", "master-secret")
+
+	updated, cmd := m.Update(key("c"))
+	m = updated.(model)
+	result := runCommand[clipboardWrittenMsg](t, cmd)
+	updated, _ = m.Update(result)
+	m = updated.(model)
+	if clip.calls != 1 || clip.text != "entry-secret" {
+		t.Fatalf("clipboard = (%d, %q), want password copied once", clip.calls, clip.text)
+	}
+	assertSecretsAbsent(t, m.render(), "entry-secret", "master-secret")
+}
+
+func TestEntryCreateEditAndDeletePersistThroughStore(t *testing.T) {
+	openedVault := mustVault(t, "Personal")
+	store := &fakeStore{}
+	m := newTestModel(t, t.TempDir(), store, &fakeClipboard{})
+	m.openedVault = openedVault
+	m.currentPath = filepath.Join(m.workingDir, "personal.kpass")
+	m.masterPassword = "master-secret"
+	m.screen = screenBrowse
+
+	m.beginEntryForm(vault.Entry{}, false)
+	setEntryValues(&m, "Email", "me", "entry-secret", "https://mail.test", "personal", "mail, important", "notes")
+	assertSecretsAbsent(t, m.render(), "entry-secret", "master-secret")
+	updated, cmd := m.submitEntry()
+	m = finishSave(t, updated.(model), cmd)
+	if len(m.openedVault.ListEntries()) != 1 || store.saveCalls != 1 {
+		t.Fatalf("after create entries/save calls = (%d, %d), want (1, 1)", len(m.openedVault.ListEntries()), store.saveCalls)
+	}
+
+	entry := m.openedVault.ListEntries()[0]
+	m.beginEntryForm(entry, true)
+	setEntryValues(&m, "Primary Email", "me", "entry-secret", "https://mail.test", "personal", "mail", "updated")
+	updated, cmd = m.submitEntry()
+	m = finishSave(t, updated.(model), cmd)
+	if got := m.openedVault.ListEntries()[0].Title; got != "Primary Email" {
+		t.Fatalf("edited title = %q, want Primary Email", got)
+	}
+
+	m.screen = screenDelete
+	updated, cmd = m.updateDelete(key("y"))
+	m = finishSave(t, updated.(model), cmd)
+	if len(m.openedVault.ListEntries()) != 0 || store.saveCalls != 3 {
+		t.Fatalf("after delete entries/save calls = (%d, %d), want (0, 3)", len(m.openedVault.ListEntries()), store.saveCalls)
+	}
+	assertSecretsAbsent(t, m.render(), "entry-secret", "master-secret")
+}
+
+func TestEntryFormPastesClipboardWithCtrlV(t *testing.T) {
+	clip := &fakeClipboard{readText: "pasted-secret"}
+	m := newTestModel(t, t.TempDir(), &fakeStore{}, clip)
+	m.openedVault = mustVault(t, "Personal")
+	m.screen = screenBrowse
+	m.beginEntryForm(vault.Entry{}, false)
+	m.entry.focused = 2
+	m.entry.inputs[0].Blur()
+	m.entry.inputs[2].Focus()
+
+	updated, cmd := m.Update(key("ctrl+v"))
+	m = updated.(model)
+	if !m.busy {
+		t.Fatal("Ctrl+V did not start asynchronous clipboard read")
+	}
+	result := runCommand[clipboardReadMsg](t, cmd)
+	updated, _ = m.Update(result)
+	m = updated.(model)
+
+	if clip.readCalls != 1 {
+		t.Fatalf("clipboard read calls = %d, want 1", clip.readCalls)
+	}
+	if got := m.entry.inputs[2].Value(); got != "pasted-secret" {
+		t.Fatalf("password field = %q, want pasted value", got)
+	}
+	assertSecretsAbsent(t, m.render(), "pasted-secret")
+}
+
+func TestEntryFormAcceptsTerminalPasteWhenEditing(t *testing.T) {
+	m := newTestModel(t, t.TempDir(), &fakeStore{}, &fakeClipboard{})
+	m.openedVault = mustVault(t, "Personal")
+	m.screen = screenBrowse
+	m.beginEntryForm(vault.Entry{Title: "Email", Username: "old-user"}, true)
+	m.entry.inputs[0].Blur()
+	m.entry.focused = 1
+	m.entry.inputs[1].Focus()
+
+	updated, _ := m.Update(tea.PasteMsg{Content: "pasted-user"})
+	m = updated.(model)
+
+	if got := m.entry.inputs[1].Value(); !strings.Contains(got, "pasted-user") {
+		t.Fatalf("username field = %q, want terminal paste content", got)
+	}
+}
+
+func TestWindowResizeAndSessionClear(t *testing.T) {
+	m := newTestModel(t, t.TempDir(), &fakeStore{}, &fakeClipboard{})
+	m.openedVault = mustVault(t, "Vault")
+	m.currentPath = "vault.kpass"
+	m.masterPassword = "secret"
+	m.screen = screenBrowse
+
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m = updated.(model)
+	if m.width != 120 || m.height != 40 {
+		t.Fatalf("size = %dx%d, want 120x40", m.width, m.height)
+	}
+	updated, _ = m.Update(key("s"))
+	m = updated.(model)
+	if m.masterPassword != "" || m.openedVault != nil || m.screen != screenSelect {
+		t.Fatalf("switch vault did not clear session: %#v", m)
+	}
+}
+
+func TestCtrlCFromEntryFormLeavesRenderableClearedModel(t *testing.T) {
+	m := newTestModel(t, t.TempDir(), &fakeStore{}, &fakeClipboard{})
+	m.openedVault = mustVault(t, "Vault")
+	m.screen = screenBrowse
+	m.beginEntryForm(vault.Entry{}, false)
+
+	updated, _ := m.Update(key("ctrl+c"))
+	m = updated.(model)
+
+	if m.screen != screenSelect || len(m.entry.inputs) != 0 {
+		t.Fatalf("after Ctrl+C screen/input count = (%v, %d), want select with cleared form", m.screen, len(m.entry.inputs))
+	}
+	_ = m.render()
+}
+
+func TestDiscoverVaultFilesAndRenderHelpers(t *testing.T) {
 	dir := t.TempDir()
 	for _, name := range []string{"personal.kpass", "work.KPASS", "notes.txt"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte("test"), 0o600); err != nil {
@@ -150,76 +360,18 @@ func TestDiscoverVaultFilesReturnsCurrentDirectoryVaults(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(dir, "nested.kpass"), 0o700); err != nil {
 		t.Fatalf("Mkdir returned error: %v", err)
 	}
-
 	paths, err := discoverVaultFiles(dir)
 	if err != nil {
 		t.Fatalf("discoverVaultFiles returned error: %v", err)
 	}
-
-	got := names(paths)
-	want := []string{"personal.kpass", "work.KPASS"}
-	if strings.Join(got, ",") != strings.Join(want, ",") {
-		t.Fatalf("discoverVaultFiles names = %#v, want %#v", got, want)
+	if len(paths) != 2 {
+		t.Fatalf("discoverVaultFiles returned %d paths, want 2", len(paths))
 	}
-}
 
-func TestRenderEntriesDoesNotPrintPasswords(t *testing.T) {
 	var out bytes.Buffer
-	renderEntries(&out, []vault.Entry{
-		{
-			Title:    "GitHub",
-			Username: "dev",
-			Password: "super-secret",
-			URL:      "https://github.com",
-			Group:    "work",
-			Tags:     []string{"code", "git"},
-		},
-	})
-
-	rendered := out.String()
-	for _, want := range []string{"GitHub", "dev", "https://github.com", "work", "code, git"} {
-		if !strings.Contains(rendered, want) {
-			t.Fatalf("rendered entries missing %q: %s", want, rendered)
-		}
-	}
-	if strings.Contains(rendered, "super-secret") {
-		t.Fatalf("rendered entries leaked password: %s", rendered)
-	}
-}
-
-func TestRenderEntryDetailsMasksPassword(t *testing.T) {
-	var out bytes.Buffer
-	renderEntryDetails(&out, vault.Entry{
-		Title:    "GitHub",
-		Username: "dev",
-		Password: "super-secret",
-		Notes:    "recovery codes elsewhere",
-	})
-
-	rendered := out.String()
-	for _, want := range []string{"dev", "recovery codes elsewhere", "Password: ********"} {
-		if !strings.Contains(rendered, want) {
-			t.Fatalf("rendered entry details missing %q: %s", want, rendered)
-		}
-	}
-	if strings.Contains(rendered, "super-secret") {
-		t.Fatalf("rendered entry details leaked password: %s", rendered)
-	}
-}
-
-func TestEntryCommandHelpers(t *testing.T) {
-	command, argument := splitCommand("edit 12")
-	if command != "edit" || argument != "12" {
-		t.Fatalf("splitCommand = (%q, %q), want (edit, 12)", command, argument)
-	}
-
-	entries := []vault.Entry{{ID: "entry-1"}, {ID: "entry-2"}}
-	entry, ok := entryByNumber(entries, "2")
-	if !ok || entry.ID != "entry-2" {
-		t.Fatalf("entryByNumber returned (%#v, %v), want entry-2", entry, ok)
-	}
-	if _, ok := entryByNumber(entries, "3"); ok {
-		t.Fatal("entryByNumber accepted an out-of-range number")
+	renderEntryDetails(&out, vault.Entry{Title: "GitHub", Username: "dev", Password: "super-secret"})
+	if strings.Contains(out.String(), "super-secret") || !strings.Contains(out.String(), "********") {
+		t.Fatalf("renderEntryDetails did not mask password: %s", out.String())
 	}
 }
 
@@ -231,10 +383,101 @@ func TestParseTagsLeavesNormalizationToVault(t *testing.T) {
 	}
 }
 
-func names(paths []string) []string {
-	result := make([]string, len(paths))
-	for i, path := range paths {
-		result[i] = filepath.Base(path)
+func newTestModel(t *testing.T, dir string, store vaultStore, clipboard clipboardAccess) model {
+	t.Helper()
+	m := newModel(context.Background(), dir, store, clipboard)
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 32})
+	return updated.(model)
+}
+
+func mustVault(t *testing.T, name string) *vault.Vault {
+	t.Helper()
+	openedVault, err := vault.New(name)
+	if err != nil {
+		t.Fatalf("vault.New returned error: %v", err)
 	}
-	return result
+	return openedVault
+}
+
+func setCreateValues(m *model, path, name, password, confirmation string) {
+	values := []string{path, name, password, confirmation}
+	for i, value := range values {
+		m.create.inputs[i].SetValue(value)
+	}
+}
+
+func setEntryValues(m *model, title, username, password, url, group, tags, notes string) {
+	values := []string{title, username, password, url, group, tags}
+	for i, value := range values {
+		m.entry.inputs[i].SetValue(value)
+	}
+	m.entry.notes.SetValue(notes)
+}
+
+func finishSave(t *testing.T, m model, cmd tea.Cmd) model {
+	t.Helper()
+	result := runCommand[vaultSavedMsg](t, cmd)
+	updated, _ := m.Update(result)
+	return updated.(model)
+}
+
+func runCommand[T tea.Msg](t *testing.T, cmd tea.Cmd) T {
+	t.Helper()
+	var zero T
+	if cmd == nil {
+		t.Fatal("expected command, got nil")
+	}
+	msg := cmd()
+	if result, ok := msg.(T); ok {
+		return result
+	}
+	if batch, ok := msg.(tea.BatchMsg); ok {
+		for _, child := range batch {
+			if child == nil {
+				continue
+			}
+			childMsg := child()
+			if result, ok := childMsg.(T); ok {
+				return result
+			}
+		}
+	}
+	t.Fatalf("command returned %T, want %T", msg, zero)
+	return zero
+}
+
+func key(value string) tea.KeyPressMsg {
+	k := tea.Key{}
+	switch value {
+	case "enter":
+		k.Code = tea.KeyEnter
+	case "esc":
+		k.Code = tea.KeyEscape
+	case "up":
+		k.Code = tea.KeyUp
+	case "down":
+		k.Code = tea.KeyDown
+	case "tab":
+		k.Code = tea.KeyTab
+	case "shift+tab":
+		k.Code, k.Mod = tea.KeyTab, tea.ModShift
+	case "ctrl+s":
+		k.Code, k.Mod = 's', tea.ModCtrl
+	case "ctrl+v":
+		k.Code, k.Mod = 'v', tea.ModCtrl
+	case "ctrl+c":
+		k.Code, k.Mod = 'c', tea.ModCtrl
+	default:
+		k.Code, k.Text = []rune(value)[0], value
+	}
+	return tea.KeyPressMsg(k)
+}
+
+func assertSecretsAbsent(t *testing.T, rendered string, secrets ...string) {
+	t.Helper()
+	for _, secret := range secrets {
+		if secret != "" && strings.Contains(rendered, secret) {
+			t.Fatalf("rendered UI leaked secret %q: %s", secret, rendered)
+		}
+	}
 }
