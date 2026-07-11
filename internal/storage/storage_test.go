@@ -240,6 +240,32 @@ func TestFileStoreLoadRejectsCorruptedCiphertext(t *testing.T) {
 	}
 }
 
+func TestFileStoreCreateRejectsExistingFile(t *testing.T) {
+	store := FileStore{KDFParams: testKDFParams()}
+	path := filepath.Join(t.TempDir(), "new.kpass")
+	original := mustVault(t)
+
+	if err := store.Save(path, original, "master-password"); err != nil {
+		t.Fatalf("Save returned error: %v", err)
+	}
+
+	second, err := vault.NewWithID("vault-2", "Work", time.Date(2026, 7, 7, 11, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("NewWithID returned error: %v", err)
+	}
+	if err := store.Create(path, second, "master-password"); !errors.Is(err, ErrVaultExists) {
+		t.Fatalf("Create error = %v, want %v", err, ErrVaultExists)
+	}
+
+	loaded, err := store.Load(path, "master-password")
+	if err != nil {
+		t.Fatalf("Load returned error: %v", err)
+	}
+	if loaded.ID != original.ID {
+		t.Fatalf("loaded vault ID = %q, want %q", loaded.ID, original.ID)
+	}
+}
+
 func TestFileStoreSaveReplacesExistingFile(t *testing.T) {
 	store := FileStore{KDFParams: testKDFParams()}
 	path := filepath.Join(t.TempDir(), "work.kpass")

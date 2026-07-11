@@ -16,14 +16,16 @@ import (
 )
 
 type fakeStore struct {
-	loaded    *vault.Vault
-	loadErr   error
-	saveErr   error
-	saved     *vault.Vault
-	path      string
-	password  string
-	loadCalls int
-	saveCalls int
+	loaded      *vault.Vault
+	loadErr     error
+	saveErr     error
+	createErr   error
+	saved       *vault.Vault
+	path        string
+	password    string
+	loadCalls   int
+	saveCalls   int
+	createCalls int
 }
 
 func (s *fakeStore) Load(path, password string) (*vault.Vault, error) {
@@ -36,6 +38,12 @@ func (s *fakeStore) Save(path string, openedVault *vault.Vault, password string)
 	s.saveCalls++
 	s.path, s.password, s.saved = path, password, cloneVault(openedVault)
 	return s.saveErr
+}
+
+func (s *fakeStore) Create(path string, openedVault *vault.Vault, password string) error {
+	s.createCalls++
+	s.path, s.password, s.saved = path, password, cloneVault(openedVault)
+	return s.createErr
 }
 
 type fakeClipboard struct {
@@ -380,6 +388,27 @@ func TestEntryFormRendersLabelAndValueOnSameLine(t *testing.T) {
 	}
 	if !strings.Contains(body, "\n\n") {
 		t.Fatalf("entry form rows have no spacing: %q", body)
+	}
+}
+
+func TestStaleAsyncMessagesDoNotClearBusyState(t *testing.T) {
+	m := newTestModel(t, t.TempDir(), &fakeStore{}, &fakeClipboard{})
+	m.currentPath = filepath.Join(m.workingDir, "personal.kpass")
+
+	var opID uint64
+	m, opID = m.beginAsync(asyncUnlock)
+	m.status = "Unlocking vault..."
+
+	updated, _ := m.Update(vaultsLoadedMsg{paths: []string{"other.kpass"}})
+	got := updated.(model)
+	if !got.busy || got.asyncKind != asyncUnlock || got.asyncID != opID {
+		t.Fatalf("stale vault list refresh cleared busy state: busy=%v kind=%v id=%d want id=%d", got.busy, got.asyncKind, got.asyncID, opID)
+	}
+
+	updated, _ = m.Update(vaultLoadedMsg{opID: opID - 1, err: vaultcrypto.ErrDecrypt})
+	got = updated.(model)
+	if !got.busy {
+		t.Fatal("stale unlock response cleared busy state")
 	}
 }
 

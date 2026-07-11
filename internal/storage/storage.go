@@ -33,6 +33,7 @@ var (
 	ErrInvalidPath        = errors.New("invalid vault path")
 	ErrInvalidVaultFile   = errors.New("invalid vault file")
 	ErrUnsupportedVersion = errors.New("unsupported vault file version")
+	ErrVaultExists        = errors.New("vault file already exists")
 )
 
 // FileStore reads and writes encrypted vault files.
@@ -48,6 +49,11 @@ func NewFileStore() FileStore {
 // Save writes vault to path using the default file store.
 func Save(path string, v *vault.Vault, masterPassword string) error {
 	return NewFileStore().Save(path, v, masterPassword)
+}
+
+// Create writes a new vault file and fails if the path already exists.
+func Create(path string, v *vault.Vault, masterPassword string) error {
+	return NewFileStore().Create(path, v, masterPassword)
 }
 
 // Load reads vault from path using the default file store.
@@ -86,6 +92,39 @@ func (s FileStore) Save(path string, v *vault.Vault, masterPassword string) erro
 	}
 
 	return writeFileAtomic(path, encoded, 0o600)
+}
+
+// Create serializes, encrypts, and writes a new vault file without overwriting an existing path.
+func (s FileStore) Create(path string, v *vault.Vault, masterPassword string) error {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return ErrInvalidPath
+	}
+	if v == nil || strings.TrimSpace(v.ID) == "" || strings.TrimSpace(v.Name) == "" {
+		return vault.ErrInvalidVault
+	}
+
+	plaintext, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	params := s.KDFParams
+	if params.Algorithm == "" {
+		params = vaultcrypto.DefaultKDFParams()
+	}
+	params.Salt = nil
+	sealed, err := vaultcrypto.EncryptWithParams(plaintext, masterPassword, params)
+	if err != nil {
+		return err
+	}
+
+	encoded, err := encodeVaultFile(sealed)
+	if err != nil {
+		return err
+	}
+
+	return writeFileExclusive(path, encoded, 0o600)
 }
 
 // Load decrypts and deserializes a vault file.
@@ -242,12 +281,62 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 		if runtime.GOOS != "windows" {
 			return err
 		}
-		if removeErr := os.Remove(path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+		return replaceFileWindows(tmpPath, path)
+	}
+	return nil
+}
+
+func replaceFileWindows(tmpPath, path string) error {
+	backupPath := path + ".bak"
+	hadExisting := false
+	if _, err := os.Stat(path); err == nil {
+		if err := os.Rename(path, backupPath); err != nil {
 			return err
 		}
-		if renameErr := os.Rename(tmpPath, path); renameErr != nil {
-			return renameErr
+		hadExisting = true
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
+	if err := os.Rename(tmpPath, path); err != nil {
+		if hadExisting {
+			_ = os.Rename(backupPath, path)
 		}
+		return err
+	}
+	if hadExisting {
+		_ = os.Remove(backupPath)
+	}
+	return nil
+}
+
+func writeFileExclusive(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return ErrVaultExists
+		}
+		return err
+	}
+
+	if _, err := file.Write(data); err != nil {
+		_ = file.Close()
+		_ = os.Remove(path)
+		return err
+	}
+	if err := file.Chmod(perm); err != nil {
+		_ = file.Close()
+		_ = os.Remove(path)
+		return err
+	}
+	if err := file.Close(); err != nil {
+		_ = os.Remove(path)
+		return err
 	}
 	return nil
 }

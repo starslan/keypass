@@ -14,6 +14,7 @@ import (
 	"charm.land/lipgloss/v2"
 
 	vaultcrypto "keypass/internal/crypto"
+	"keypass/internal/storage"
 	"keypass/internal/vault"
 )
 
@@ -43,26 +44,43 @@ const (
 	saveEntry
 )
 
+type asyncKind int
+
+const (
+	asyncNone asyncKind = iota
+	asyncLoadVaults
+	asyncUnlock
+	asyncSave
+	asyncClipboardWrite
+	asyncClipboardRead
+)
+
 type vaultsLoadedMsg struct {
-	paths []string
-	err   error
+	opID    uint64
+	tracked bool
+	paths   []string
+	err     error
 }
 
 type vaultLoadedMsg struct {
+	opID        uint64
 	openedVault *vault.Vault
 	err         error
 }
 
 type vaultSavedMsg struct {
+	opID uint64
 	kind saveKind
 	err  error
 }
 
 type clipboardWrittenMsg struct {
-	err error
+	opID uint64
+	err  error
 }
 
 type clipboardReadMsg struct {
+	opID uint64
 	text string
 	err  error
 }
@@ -98,6 +116,9 @@ type model struct {
 	height         int
 	status         string
 	busy           bool
+	asyncKind      asyncKind
+	asyncID        uint64
+	asyncSeq       uint64
 	spinner        spinner.Model
 
 	paths          []string
@@ -180,11 +201,32 @@ func (m model) Init() tea.Cmd {
 }
 
 func (m model) loadVaultPaths() tea.Cmd {
+	return m.loadVaultPathsCmd(0, false)
+}
+
+func (m model) loadVaultPathsCmd(opID uint64, tracked bool) tea.Cmd {
 	workingDir := m.workingDir
 	return func() tea.Msg {
 		paths, err := discoverVaultFiles(workingDir)
-		return vaultsLoadedMsg{paths: paths, err: err}
+		return vaultsLoadedMsg{opID: opID, tracked: tracked, paths: paths, err: err}
 	}
+}
+
+func (m model) beginAsync(kind asyncKind) (model, uint64) {
+	m.asyncSeq++
+	m.asyncKind = kind
+	m.asyncID = m.asyncSeq
+	m.busy = true
+	return m, m.asyncID
+}
+
+func (m model) finishAsync(opID uint64, kind asyncKind) (model, bool) {
+	if !m.busy || m.asyncID != opID || m.asyncKind != kind {
+		return m, false
+	}
+	m.busy = false
+	m.asyncKind = asyncNone
+	return m, true
 }
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -205,15 +247,27 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 	case vaultsLoadedMsg:
-		m.busy = false
-		if msg.err != nil {
-			m.status = "Unable to scan vaults: " + msg.err.Error()
-		} else {
-			m.paths = msg.paths
-			m.clampVaultSelection()
+		if msg.tracked {
+			var ok bool
+			m, ok = m.finishAsync(msg.opID, asyncLoadVaults)
+			if !ok {
+				return m, nil
+			}
+			if msg.err != nil {
+				m.status = "Unable to scan vaults: " + msg.err.Error()
+				return m, nil
+			}
+		} else if msg.err != nil {
+			return m, nil
 		}
+		m.paths = msg.paths
+		m.clampVaultSelection()
 	case vaultLoadedMsg:
-		m.busy = false
+		var ok bool
+		m, ok = m.finishAsync(msg.opID, asyncUnlock)
+		if !ok {
+			return m, nil
+		}
 		if msg.err != nil {
 			m.masterPassword = ""
 			m.unlockInput.SetValue("")
@@ -231,14 +285,26 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.status = ""
 		m.screen = screenBrowse
 	case vaultSavedMsg:
-		m.busy = false
+		var ok bool
+		m, ok = m.finishAsync(msg.opID, asyncSave)
+		if !ok {
+			return m, nil
+		}
 		if msg.err != nil {
-			m.status = "Unable to save vault: " + msg.err.Error()
+			if errors.Is(msg.err, storage.ErrVaultExists) {
+				m.status = "A file already exists at that vault path."
+			} else {
+				m.status = "Unable to save vault: " + msg.err.Error()
+			}
 			m.pendingVault = nil
 			if msg.kind == saveCreate {
 				m.masterPassword = ""
 				m.currentPath = ""
 			}
+			return m, nil
+		}
+		if m.pendingVault == nil {
+			m.status = "Unable to save vault."
 			return m, nil
 		}
 		m.openedVault = m.pendingVault
@@ -251,14 +317,22 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, m.loadVaultPaths()
 	case clipboardWrittenMsg:
-		m.busy = false
+		var ok bool
+		m, ok = m.finishAsync(msg.opID, asyncClipboardWrite)
+		if !ok {
+			return m, nil
+		}
 		if msg.err != nil {
 			m.status = "Unable to copy password: " + msg.err.Error()
 		} else {
 			m.status = "Password copied to clipboard."
 		}
 	case clipboardReadMsg:
-		m.busy = false
+		var ok bool
+		m, ok = m.finishAsync(msg.opID, asyncClipboardRead)
+		if !ok {
+			return m, nil
+		}
 		if msg.err != nil {
 			m.status = "Unable to paste from clipboard: " + msg.err.Error()
 			return m, nil
@@ -350,8 +424,9 @@ func (m model) updateSelect(key tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.openPathMode = true
 		return m, m.pathInput.Focus()
 	case "r":
-		m.busy = true
-		return m, tea.Batch(m.loadVaultPaths(), m.spinner.Tick)
+		var opID uint64
+		m, opID = m.beginAsync(asyncLoadVaults)
+		return m, tea.Batch(m.loadVaultPathsCmd(opID, true), m.spinner.Tick)
 	}
 	return m, nil
 }
@@ -433,11 +508,12 @@ func (m model) submitCreate() (tea.Model, tea.Cmd) {
 	m.currentPath = path
 	m.masterPassword = password
 	m.pendingVault = createdVault
-	m.busy = true
+	var opID uint64
+	m, opID = m.beginAsync(asyncSave)
 	m.status = "Creating encrypted vault..."
 	store := m.store
 	return m, tea.Batch(func() tea.Msg {
-		return vaultSavedMsg{kind: saveCreate, err: store.Save(path, createdVault, password)}
+		return vaultSavedMsg{opID: opID, kind: saveCreate, err: store.Create(path, createdVault, password)}
 	}, m.spinner.Tick)
 }
 
@@ -463,12 +539,13 @@ func (m model) updateUnlock(key tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.masterPassword = password
-		m.busy = true
+		var opID uint64
+		m, opID = m.beginAsync(asyncUnlock)
 		m.status = "Unlocking vault..."
 		store, path := m.store, m.currentPath
 		return m, tea.Batch(func() tea.Msg {
 			openedVault, err := store.Load(path, password)
-			return vaultLoadedMsg{openedVault: openedVault, err: err}
+			return vaultLoadedMsg{opID: opID, openedVault: openedVault, err: err}
 		}, m.spinner.Tick)
 	default:
 		var cmd tea.Cmd
@@ -538,8 +615,9 @@ func (m model) updateBrowse(msg tea.Msg, key tea.KeyPressMsg) (tea.Model, tea.Cm
 		m.clearSession()
 		m.screen = screenSelect
 		m.status = ""
-		m.busy = true
-		return m, tea.Batch(m.loadVaultPaths(), m.spinner.Tick)
+		var opID uint64
+		m, opID = m.beginAsync(asyncLoadVaults)
+		return m, tea.Batch(m.loadVaultPathsCmd(opID, true), m.spinner.Tick)
 	}
 	return m, nil
 }
@@ -607,12 +685,13 @@ func (m model) updateEntryForm(msg tea.Msg, key tea.KeyPressMsg) (tea.Model, tea
 	case "ctrl+s":
 		return m.submitEntry()
 	case "ctrl+v":
-		m.busy = true
+		var opID uint64
+		m, opID = m.beginAsync(asyncClipboardRead)
 		m.status = "Reading clipboard..."
 		clipboard, ctx := m.clipboard, m.ctx
 		return m, tea.Batch(func() tea.Msg {
 			text, err := clipboard.Read(ctx)
-			return clipboardReadMsg{text: text, err: err}
+			return clipboardReadMsg{opID: opID, text: text, err: err}
 		}, m.spinner.Tick)
 	}
 
@@ -669,11 +748,12 @@ func (m model) submitEntry() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	m.pendingVault = candidate
-	m.busy = true
+	var opID uint64
+	m, opID = m.beginAsync(asyncSave)
 	m.status = "Saving encrypted vault..."
 	store, path, password := m.store, m.currentPath, m.masterPassword
 	return m, tea.Batch(func() tea.Msg {
-		return vaultSavedMsg{kind: saveEntry, err: store.Save(path, candidate, password)}
+		return vaultSavedMsg{opID: opID, kind: saveEntry, err: store.Save(path, candidate, password)}
 	}, m.spinner.Tick)
 }
 
@@ -694,11 +774,12 @@ func (m model) updateDelete(key tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.pendingVault = candidate
-		m.busy = true
+		var opID uint64
+		m, opID = m.beginAsync(asyncSave)
 		m.status = "Saving encrypted vault..."
 		store, path, password := m.store, m.currentPath, m.masterPassword
 		return m, tea.Batch(func() tea.Msg {
-			return vaultSavedMsg{kind: saveEntry, err: store.Save(path, candidate, password)}
+			return vaultSavedMsg{opID: opID, kind: saveEntry, err: store.Save(path, candidate, password)}
 		}, m.spinner.Tick)
 	}
 	return m, nil
@@ -713,11 +794,12 @@ func (m model) copyCurrentPassword() (tea.Model, tea.Cmd) {
 		m.status = "Entry has no password to copy."
 		return m, nil
 	}
-	m.busy = true
+	var opID uint64
+	m, opID = m.beginAsync(asyncClipboardWrite)
 	m.status = "Copying password..."
 	writer, ctx, password := m.clipboard, m.ctx, entry.Password
 	return m, tea.Batch(func() tea.Msg {
-		return clipboardWrittenMsg{err: writer.Write(ctx, password)}
+		return clipboardWrittenMsg{opID: opID, err: writer.Write(ctx, password)}
 	}, m.spinner.Tick)
 }
 

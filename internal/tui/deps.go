@@ -11,6 +11,7 @@ import (
 type vaultStore interface {
 	Load(path, masterPassword string) (*vault.Vault, error)
 	Save(path string, openedVault *vault.Vault, masterPassword string) error
+	Create(path string, openedVault *vault.Vault, masterPassword string) error
 }
 
 type clipboardAccess interface {
@@ -26,6 +27,10 @@ func (fileStore) Load(path, masterPassword string) (*vault.Vault, error) {
 
 func (fileStore) Save(path string, openedVault *vault.Vault, masterPassword string) error {
 	return storage.Save(path, openedVault, masterPassword)
+}
+
+func (fileStore) Create(path string, openedVault *vault.Vault, masterPassword string) error {
+	return storage.Create(path, openedVault, masterPassword)
 }
 
 type systemClipboard struct{}
